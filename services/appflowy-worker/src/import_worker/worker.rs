@@ -1049,6 +1049,10 @@ async fn process_unzip_file(
     folder.insert_views(orphan_views, import_task.uid);
   }
 
+  // The server reads the views of a workspace from its own table, which it fills when the views
+  // are written through it, so the views of the import have to be written there as well.
+  let projected_views = folder.get_all_views(import_task.uid);
+
   // 6. Encode Folder
   let folder_collab = folder
     .encode_collab_v1(|collab| CollabType::Folder.validate_require_data(collab))
@@ -1111,6 +1115,15 @@ async fn process_unzip_file(
       err
     ))
   })?;
+
+  project_folder_views(transaction.deref_mut(), &workspace_id, &projected_views)
+    .await
+    .map_err(|err| {
+      ImportError::Internal(anyhow!(
+        "Failed to insert folder views into database when importing data: {:?}",
+        err
+      ))
+    })?;
 
   trace!(
     "[Import]: {} update task:{} status to completed",
@@ -1621,4 +1634,86 @@ fn collab_key(workspace_id: &Uuid, object_id: &Uuid) -> String {
 
 fn encode_collab_key<T: Display>(object_id: T) -> String {
   format!("encode_collab_v0:{}", object_id)
+}
+
+/// Write the views of the folder into the table that the server reads them from.
+async fn project_folder_views(
+  conn: &mut sqlx::PgConnection,
+  workspace_id: &Uuid,
+  views: &[Arc<View>],
+) -> Result<(), sqlx::Error> {
+  let mut previous: HashMap<&str, &str> = HashMap::new();
+  for view in views {
+    let mut last: Option<&str> = None;
+    for child in view.children.iter() {
+      if let Some(last) = last {
+        previous.insert(child.id.as_str(), last);
+      }
+      last = Some(child.id.as_str());
+    }
+  }
+
+  for view in views {
+    let Ok(view_id) = Uuid::parse_str(&view.id) else {
+      continue;
+    };
+    let parent_view_id = Uuid::parse_str(&view.parent_view_id).ok();
+    let prev_view_id = previous
+      .get(view.id.as_str())
+      .and_then(|id| Uuid::parse_str(id).ok());
+    let children: Vec<Uuid> = view
+      .children
+      .iter()
+      .filter_map(|child| Uuid::parse_str(&child.id).ok())
+      .collect();
+    let extra: Option<serde_json::Value> = view
+      .extra
+      .as_deref()
+      .and_then(|extra| serde_json::from_str(extra).ok());
+    let is_space = extra
+      .as_ref()
+      .and_then(|extra| extra.get("is_space"))
+      .and_then(|is_space| is_space.as_bool())
+      .unwrap_or(false);
+    let icon = view
+      .icon
+      .as_ref()
+      .and_then(|icon| serde_json::to_value(icon).ok());
+
+    sqlx::query(
+      "INSERT INTO af_folder_view (workspace_id, view_id, parent_view_id, name, icon, layout, \
+       is_space, extra, created_at, created_by, last_edited_time, last_edited_by, prev_view_id, \
+       children) \
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+       ON CONFLICT (workspace_id, view_id) DO NOTHING",
+    )
+    .bind(workspace_id)
+    .bind(view_id)
+    .bind(parent_view_id)
+    .bind(&view.name)
+    .bind(icon)
+    .bind(view.layout.clone() as u8 as i16)
+    .bind(is_space)
+    .bind(extra)
+    .bind(view.created_at)
+    .bind(view.created_by)
+    .bind(view.last_edited_time)
+    .bind(view.last_edited_by)
+    .bind(prev_view_id)
+    .bind(children)
+    .execute(&mut *conn)
+    .await?;
+  }
+
+  sqlx::query(
+    "INSERT INTO af_folder_sync_state (workspace_id, last_synced_rid, is_full_projection, \
+     requested_full_reconcile_generation, completed_full_reconcile_generation) \
+     VALUES ($1, '0-0', TRUE, 1, 1) \
+     ON CONFLICT (workspace_id) DO UPDATE SET is_full_projection = TRUE, \
+     requested_full_reconcile_generation = 1, completed_full_reconcile_generation = 1",
+  )
+  .bind(workspace_id)
+  .execute(&mut *conn)
+  .await?;
+  Ok(())
 }

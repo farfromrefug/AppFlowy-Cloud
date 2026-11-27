@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+FROM rust:1.86-bookworm AS builder
+RUN apt-get update && apt-get install -y protobuf-compiler lld clang && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=6
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git --mount=type=cache,target=/app/target \
+    cargo build --profile ci --bin appflowy_worker --manifest-path services/appflowy-worker/Cargo.toml \
+    && cp target/ci/appflowy_worker /appflowy_worker
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && apt-get clean -y && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/
+COPY --from=builder /appflowy_worker /usr/local/bin/appflowy_worker
+ENV APP_ENVIRONMENT=production RUST_BACKTRACE=1
+CMD ["appflowy_worker"]
